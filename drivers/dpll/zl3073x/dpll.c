@@ -2466,24 +2466,6 @@ static int zl3073x_dpll_ptp_gettimex64(struct ptp_clock_info *info,
 }
 
 /**
- * zl3073x_dpll_ptp_settime64 - set ToD counters to given time
- * @info: PTP clock info
- * @ts: timespec with time to set
- *
- * Return: 0 on success, <0 on error
- */
-static int zl3073x_dpll_ptp_settime64(struct ptp_clock_info *info,
-				      const struct timespec64 *ts)
-{
-	struct zl3073x_dpll *zldpll = container_of(info, struct zl3073x_dpll,
-						   ptp_info);
-
-	guard(mutex)(&zldpll->ptp_lock);
-
-	return zl3073x_chan_tod_write(zldpll->dev, zldpll->id, *ts);
-}
-
-/**
  * zl3073x_dpll_ptp_phase_step - execute one output phase step
  * @zldpll: DPLL channel
  * @out_mask: bitmask of outputs to step
@@ -2722,44 +2704,38 @@ unlock_tie:
 }
 
 /**
- * zl3073x_dpll_ptp_adjtime - adjust PTP clock time
- * @info: PTP clock info
- * @delta: time adjustment in nanoseconds
+ * zl3073x_dpll_ptp_time_adjust - adjust the clock by seconds and a remainder
+ * @zldpll: DPLL channel
+ * @sec: seconds part of the adjustment
+ * @rem: sub-second part in nanoseconds, within (-NSEC_PER_SEC, NSEC_PER_SEC)
+ * @partial_ok: return 0 when only the sub-second part failed
  *
- * For NCO, large deltas (>= 1 second) are split into a ToD
- * read-modify-write for the seconds part and an output phase step for
- * the sub-second remainder. Sub-second deltas use phase step directly,
- * falling back to ToD read-modify-write if phase step or TIE write
- * fails. In AUTO/REFLOCK modes, large deltas are split into ToD
- * read-modify-write for seconds and TIE write for the sub-second
- * remainder. Sub-second deltas use TIE write directly, except for a
- * remainder outside [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS), which moves a
- * second through the ToD first.
+ * For NCO, the seconds go through a ToD read-modify-write and the
+ * sub-second remainder through an output phase step, falling back to a
+ * ToD read-modify-write if the phase step fails. In AUTO/REFLOCK modes
+ * the remainder goes through a TIE write instead, except for a remainder
+ * outside [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS), which moves a second
+ * through the ToD first. Modes without phase step or TIE, and
+ * adjustments without a sub-second remainder, adjust the ToD alone.
  *
  * If the seconds part was already committed when the sub-second
- * mechanism fails, returns 0 to prevent the PTP servo from retrying
- * the full delta and applying seconds again.
+ * mechanism fails, returns 0 with @partial_ok, for a caller whose retry
+ * of the full delta would apply the seconds again.
  *
+ * Context: Caller must hold zldpll->ptp_lock.
  * Return: 0 on success (or partial success), <0 on error
  */
-static int zl3073x_dpll_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
+static int zl3073x_dpll_ptp_time_adjust(struct zl3073x_dpll *zldpll, s64 sec,
+					s32 rem, bool partial_ok)
 {
-	struct zl3073x_dpll *zldpll = container_of(info, struct zl3073x_dpll,
-						   ptp_info);
 	struct zl3073x_dev *zldev = zldpll->dev;
 	const struct zl3073x_chan *chan;
 	struct timespec64 ts;
 	bool is_nco, is_tie;
-	s32 rem;
-	s64 sec;
 	int rc;
 
-	if (!delta)
+	if (!sec && !rem)
 		return 0;
-
-	sec = div_s64_rem(delta, NSEC_PER_SEC, &rem);
-
-	guard(mutex)(&zldpll->ptp_lock);
 
 	/* Hold the channel lock only to read the mode. The ToD, TIE and phase
 	 * step operations below can wait for up to seconds and they do not
@@ -2771,18 +2747,14 @@ static int zl3073x_dpll_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 	is_tie = zl3073x_chan_mode_supports_tie(chan);
 	mutex_unlock(&zldpll->lock);
 
-	/* Modes without phase step or TIE, and deltas without a sub-second
-	 * remainder, use plain ToD adjust.
-	 */
-	if (!rem || (!is_nco && !is_tie))
-		return zl3073x_chan_tod_adjust(zldev, zldpll->id,
-					       ns_to_timespec64(delta));
+	/* Whole seconds or no output-coherent mechanism: plain ToD adjust */
+	if (!rem || (!is_nco && !is_tie)) {
+		set_normalized_timespec64(&ts, sec, rem);
+		return zl3073x_chan_tod_adjust(zldev, zldpll->id, ts);
+	}
 
-	/* Split off seconds via ToD read-modify-write so the sub-second
-	 * remainder can be applied through the output-coherent mechanism
-	 * (phase step or TIE write). A TIE write only works within
-	 * [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS): move a second of a remainder
-	 * outside to the ToD.
+	/* A TIE write only works within [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS):
+	 * move a second of a remainder outside to the ToD.
 	 */
 	if (is_tie) {
 		if (rem < ZL_TIE_WR_MIN_NS) {
@@ -2828,17 +2800,81 @@ static int zl3073x_dpll_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 
 	/* In the unlikely event that both phase step/TIE write and fallback
 	 * ToD adjust fail after seconds were already committed, return
-	 * success to prevent the PTP servo from retrying the full delta and
-	 * applying seconds again. The sub-second residual will self-correct
-	 * in the next servo cycle.
+	 * success with @partial_ok so that the PTP servo does not retry the
+	 * full delta and apply seconds again. The sub-second residual will
+	 * self-correct in the next servo cycle.
 	 */
-	if (rc && sec) {
+	if (rc && sec && partial_ok) {
 		dev_warn(zldev->dev,
 			 "Sub-second adjustment failed after seconds applied\n");
 		return 0;
 	}
 
 	return rc;
+}
+
+/**
+ * zl3073x_dpll_ptp_adjtime - adjust PTP clock time
+ * @info: PTP clock info
+ * @delta: time adjustment in nanoseconds
+ *
+ * Return: 0 on success (or partial success), <0 on error
+ */
+static int zl3073x_dpll_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
+{
+	struct zl3073x_dpll *zldpll = container_of(info, struct zl3073x_dpll,
+						   ptp_info);
+	s32 rem;
+	s64 sec;
+
+	if (!delta)
+		return 0;
+
+	sec = div_s64_rem(delta, NSEC_PER_SEC, &rem);
+
+	guard(mutex)(&zldpll->ptp_lock);
+
+	return zl3073x_dpll_ptp_time_adjust(zldpll, sec, rem, true);
+}
+
+/**
+ * zl3073x_dpll_ptp_settime64 - set ToD counters to given time
+ * @info: PTP clock info
+ * @ts: timespec with time to set
+ *
+ * A direct ToD write is loaded at the next internal 1 Hz edge, 0..1 s
+ * after the call, and moves the ToD second boundary away from the
+ * stepped outputs by the written nanoseconds. Set the time as an
+ * adjustment by the difference to the current ToD instead, rounded to
+ * the nearest second so that the remainder stays within +-0.5 s: the ToD
+ * read-modify-write for the seconds compensates the load delay, the
+ * remainder goes through the output-coherent mechanism (see
+ * zl3073x_dpll_ptp_time_adjust()).
+ *
+ * Return: 0 on success, <0 on error
+ */
+static int zl3073x_dpll_ptp_settime64(struct ptp_clock_info *info,
+				      const struct timespec64 *ts)
+{
+	struct zl3073x_dpll *zldpll = container_of(info, struct zl3073x_dpll,
+						   ptp_info);
+	struct timespec64 now;
+	s64 diff, sec;
+	s32 rem;
+	int rc;
+
+	guard(mutex)(&zldpll->ptp_lock);
+
+	rc = zl3073x_chan_tod_read(zldpll->dev, zldpll->id, false, &now, NULL);
+	if (rc)
+		return rc;
+
+	diff = timespec64_to_ns(ts) - timespec64_to_ns(&now);
+	sec = DIV_S64_ROUND_CLOSEST(diff, NSEC_PER_SEC);
+	rem = diff - sec * NSEC_PER_SEC;
+
+	/* A retry reads the ToD again, so report a failed remainder */
+	return zl3073x_dpll_ptp_time_adjust(zldpll, sec, rem, false);
 }
 
 /**
