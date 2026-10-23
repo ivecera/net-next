@@ -29,7 +29,10 @@ struct zl3073x_dpll;
 #define ZL_POLL_PHASE_STEP_TIMEOUT_US	(3000 * USEC_PER_MSEC)
 #define ZL_POLL_TIE_WR_TIMEOUT_US	(1000 * USEC_PER_MSEC)
 #define ZL_POLL_TOD_RD_TIMEOUT_US	(30 * USEC_PER_MSEC)
-#define ZL_POLL_TOD_WR_TIMEOUT_US	(1000 * USEC_PER_MSEC)
+/* A ToD write completes at the next internal 1 Hz edge, up to one second
+ * after it was issued, plus device and bus latency.
+ */
+#define ZL_POLL_TOD_WR_TIMEOUT_US	(1500 * USEC_PER_MSEC)
 
 enum zl3073x_flags {
 	ZL3073X_FLAG_REF_PHASE_COMP_32_BIT,
