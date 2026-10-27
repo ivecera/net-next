@@ -2474,15 +2474,16 @@ static int zl3073x_dpll_ptp_gettimex64(struct ptp_clock_info *info,
  *
  * Waits for the previous phase step without the channel lock, as the device
  * can take up to three seconds to complete it. A step with @tod_step is then
- * issued under the channel lock and only in NCO mode, the only mode where the
- * device expects a ToD step. A step of outputs only follows a ToD step of the
- * same adjustment and is issued in any mode, so all outputs get the same step
- * even if the channel has left NCO mode in the meantime.
+ * issued under the channel lock and only in a mode without TIE write (NCO,
+ * freerun, holdover), where it is the mechanism that steps the ToD with the
+ * outputs. A step of outputs only follows a ToD step of the same adjustment
+ * and is issued in any mode, so all outputs get the same step even if the
+ * channel has changed its mode in the meantime.
  *
  * Context: Caller must hold zldev->phase_step_lock.
  * Return:
  * * %0			- success
- * * %-EOPNOTSUPP	- @tod_step is set and channel is not in NCO mode
+ * * %-EOPNOTSUPP	- @tod_step is set in a mode with TIE write
  * * negative		- other error
  */
 static int zl3073x_dpll_ptp_phase_step(struct zl3073x_dpll *zldpll,
@@ -2503,7 +2504,7 @@ static int zl3073x_dpll_ptp_phase_step(struct zl3073x_dpll *zldpll,
 
 	mutex_lock(&zldpll->lock);
 	chan = zl3073x_chan_state_get(zldev, zldpll->id);
-	if (zl3073x_chan_mode_is_nco(chan))
+	if (!zl3073x_chan_mode_supports_tie(chan))
 		rc = zl3073x_chan_phase_step(zldev, zldpll->id, out_mask,
 					     step_cycles, true);
 	else
@@ -2521,7 +2522,8 @@ static int zl3073x_dpll_ptp_phase_step(struct zl3073x_dpll *zldpll,
  *
  * Uses the output phase step mechanism with tod_step=1 to adjust both
  * the output clock phase and the ToD counter simultaneously. This keeps
- * outputs and ToD coherent. Only valid for NCO.
+ * outputs and ToD coherent. Used in the modes without TIE write: NCO,
+ * freerun and holdover.
  *
  * Outputs are grouped by synthesizer since the phase step value is in
  * synthesizer clock cycles. The first synth group with enabled outputs
@@ -2533,7 +2535,8 @@ static int zl3073x_dpll_ptp_phase_step(struct zl3073x_dpll *zldpll,
  * Return:
  * * %0			- success (or partial success if a later synth group
  *			  failed after the first was already stepped)
- * * %-EOPNOTSUPP	- no synths available or channel is not in NCO mode
+ * * %-EOPNOTSUPP	- no synths available or channel is in a mode with TIE
+ *			  write
  * * negative		- error
  */
 static int zl3073x_dpll_ptp_adjtime_phase_step(struct zl3073x_dpll *zldpll,
@@ -2730,13 +2733,13 @@ static int zl3073x_dpll_ptp_sec_adjust(struct zl3073x_dpll *zldpll, s64 sec)
  * @sec: seconds part of the adjustment
  * @rem: sub-second part in nanoseconds, within (-NSEC_PER_SEC, NSEC_PER_SEC)
  *
- * For NCO, the seconds go through a ToD read-modify-write and the
- * sub-second remainder through an output phase step, falling back to a
- * ToD read-modify-write if the phase step fails. In AUTO/REFLOCK modes
- * the remainder goes through a TIE write instead, except for a remainder
- * outside [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS), which moves a second
- * through the ToD first. Modes without phase step or TIE, and
- * adjustments without a sub-second remainder, adjust the ToD alone.
+ * The seconds go through a ToD read-modify-write. The sub-second
+ * remainder goes through a TIE write in AUTO and REFLOCK modes, except
+ * for a remainder outside [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS), which
+ * moves a second through the ToD first, and through an output phase step
+ * with tod_step in the other modes (NCO, freerun, holdover), falling back
+ * to a ToD read-modify-write if the step fails. Adjustments without a
+ * sub-second remainder adjust the ToD alone.
  *
  * If the seconds part was already committed when the sub-second
  * mechanism fails, returns 0 to prevent the PTP servo from retrying
@@ -2751,11 +2754,17 @@ static int zl3073x_dpll_ptp_time_adjust(struct zl3073x_dpll *zldpll, s64 sec,
 	struct zl3073x_dev *zldev = zldpll->dev;
 	const struct zl3073x_chan *chan;
 	struct timespec64 ts;
-	bool is_nco, is_tie;
+	bool is_tie;
 	int rc;
 
 	if (!sec && !rem)
 		return 0;
+
+	/* Whole seconds: plain ToD adjust */
+	if (!rem) {
+		set_normalized_timespec64(&ts, sec, 0);
+		return zl3073x_chan_tod_adjust(zldev, zldpll->id, ts);
+	}
 
 	/* Hold the channel lock only to read the mode. The ToD, TIE and phase
 	 * step operations below can wait for up to seconds and they do not
@@ -2763,15 +2772,8 @@ static int zl3073x_dpll_ptp_time_adjust(struct zl3073x_dpll *zldpll, s64 sec,
 	 */
 	mutex_lock(&zldpll->lock);
 	chan = zl3073x_chan_state_get(zldev, zldpll->id);
-	is_nco = zl3073x_chan_mode_is_nco(chan);
 	is_tie = zl3073x_chan_mode_supports_tie(chan);
 	mutex_unlock(&zldpll->lock);
-
-	/* Whole seconds or no output-coherent mechanism: plain ToD adjust */
-	if (!rem || (!is_nco && !is_tie)) {
-		set_normalized_timespec64(&ts, sec, rem);
-		return zl3073x_chan_tod_adjust(zldev, zldpll->id, ts);
-	}
 
 	/* A TIE write only works within [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS):
 	 * move a second of a remainder outside to the ToD.
@@ -2792,13 +2794,13 @@ static int zl3073x_dpll_ptp_time_adjust(struct zl3073x_dpll *zldpll, s64 sec,
 			return rc;
 	}
 
-	/* Apply sub-second delta via phase step (NCO) or TIE write */
-	if (is_nco) {
-		rc = zl3073x_dpll_ptp_adjtime_phase_step(zldpll, rem);
+	/* Apply the sub-second delta via TIE write or output phase step */
+	if (is_tie) {
+		rc = zl3073x_dpll_ptp_tie_write(zldpll, rem);
 		if (!rc)
 			return 0;
 	} else {
-		rc = zl3073x_dpll_ptp_tie_write(zldpll, rem);
+		rc = zl3073x_dpll_ptp_adjtime_phase_step(zldpll, rem);
 		if (!rc)
 			return 0;
 	}
