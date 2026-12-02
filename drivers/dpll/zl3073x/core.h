@@ -26,7 +26,10 @@ struct zl3073x_dpll;
 #define ZL_POLL_HWREG_TIMEOUT_US	(50 * USEC_PER_MSEC)
 #define ZL_POLL_MB_TIMEOUT_US		(30 * USEC_PER_MSEC)
 #define ZL_POLL_PHASE_ERR_TIMEOUT_US	(50 * USEC_PER_MSEC)
-#define ZL_POLL_PHASE_STEP_TIMEOUT_US	(3000 * USEC_PER_MSEC)
+/* The device can stay busy with an output phase step for more than 3 s
+ * after the outputs and the ToD have been stepped.
+ */
+#define ZL_POLL_PHASE_STEP_TIMEOUT_US	(5000 * USEC_PER_MSEC)
 #define ZL_POLL_TIE_WR_TIMEOUT_US	(1000 * USEC_PER_MSEC)
 #define ZL_POLL_TOD_RD_TIMEOUT_US	(30 * USEC_PER_MSEC)
 /* A ToD write completes at the next internal 1 Hz edge, up to one second

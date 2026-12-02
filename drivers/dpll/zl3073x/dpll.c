@@ -2473,7 +2473,7 @@ static int zl3073x_dpll_ptp_gettimex64(struct ptp_clock_info *info,
  * @tod_step: also step the ToD counter
  *
  * Waits for the previous phase step without the channel lock, as the device
- * can take up to three seconds to complete it. A step with @tod_step is then
+ * can take seconds to complete it. A step with @tod_step is then
  * issued under the channel lock and only in NCO mode, the only mode where the
  * device expects a ToD step. A step of outputs only follows a ToD step of the
  * same adjustment and is issued in any mode, so all outputs get the same step
@@ -2803,7 +2803,12 @@ static int zl3073x_dpll_ptp_time_adjust(struct zl3073x_dpll *zldpll, s64 sec,
 			return 0;
 	}
 
-	/* Phase step or TIE write failed, fall back to ToD adjust */
+	/* Phase step or TIE write failed, fall back to ToD adjust, which
+	 * moves the ToD alone, away from the stepped outputs.
+	 */
+	dev_warn_ratelimited(zldev->dev,
+			     "DPLL%u sub-second adjustment failed (%pe), adjusting the ToD alone\n",
+			     zldpll->id, ERR_PTR(rc));
 	rc = zl3073x_chan_tod_adjust(zldev, zldpll->id,
 				     ns_to_timespec64(rem));
 
