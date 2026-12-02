@@ -58,7 +58,40 @@ int zl3073x_chan_phase_step(struct zl3073x_dev *zldev, u8 ch,
 
 int zl3073x_chan_df_offset_set(struct zl3073x_dev *zldev, u8 ch, s64 offset);
 
+/* The device steps the ToD counter together with the DPLL phase on a TIE
+ * write, but derives the change of the ToD seconds from the change of the
+ * nanoseconds alone: it adds a second when the nanoseconds drop by more
+ * than about half a second (1..10 ms above it on the tested boards) and
+ * never subtracts one. The ToD therefore ends up right only when the step
+ * does not take the nanoseconds below zero, does not take them across
+ * the next second unless it is below ZL_TIE_WR_WRAP_NS, and is not below
+ * -ZL_TIE_WR_WRAP_NS; the margin in ZL_TIE_WR_WRAP_NS keeps the drops
+ * the device has to judge clear of its threshold. zl3073x_chan_tie_write()
+ * issues a write only when the ToD nanoseconds are in a window where this
+ * holds, keeping ZL_TIE_WR_TOD_GUARD_NS before the window closes for the
+ * command and its application by the device. A step outside
+ * [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS) has no such window and must be
+ * split by the caller: one second through the ToD read-modify-write, the
+ * rest through the TIE write.
+ */
+#define ZL_TIE_WR_TOD_GUARD_NS	(50 * NSEC_PER_MSEC)
+#define ZL_TIE_WR_WRAP_NS	(NSEC_PER_SEC / 2 - 50 * NSEC_PER_MSEC)
+#define ZL_TIE_WR_MIN_NS	(-ZL_TIE_WR_WRAP_NS)
+#define ZL_TIE_WR_MAX_NS	(NSEC_PER_SEC - 2 * ZL_TIE_WR_TOD_GUARD_NS)
+
+/**
+ * zl3073x_chan_tie_needs_window - check if a TIE write needs a ToD window
+ * @delta_ns: the step in nanoseconds
+ *
+ * Return: true if zl3073x_chan_tie_write() checks the ToD for @delta_ns
+ */
+static inline bool zl3073x_chan_tie_needs_window(s64 delta_ns)
+{
+	return delta_ns < 0 || delta_ns >= ZL_TIE_WR_WRAP_NS;
+}
+
 int zl3073x_chan_tie_ready_wait(struct zl3073x_dev *zldev);
+int zl3073x_chan_tie_prepare(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns);
 int zl3073x_chan_tie_write(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns);
 
 /**

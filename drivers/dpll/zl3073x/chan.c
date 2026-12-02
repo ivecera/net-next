@@ -485,35 +485,124 @@ int zl3073x_chan_tie_ready_wait(struct zl3073x_dev *zldev)
 }
 
 /**
- * zl3073x_chan_tie_write - adjust DPLL phase using TIE write
+ * zl3073x_chan_tie_prepare - load a TIE write for a channel
  * @zldev: pointer to zl3073x device
  * @ch: DPLL channel index
- * @delta_ns: phase adjustment in nanoseconds (must be in (-1s, 1s))
+ * @delta_ns: phase adjustment in nanoseconds (must be in
+ *            [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS))
  *
- * Converts nanoseconds to TIE units (0.01 ps) and writes TIE data
- * to the specified channel.
+ * Selects the channel and writes the TIE data, converted from nanoseconds
+ * to TIE units (0.01 ps), so that zl3073x_chan_tie_write() has only the
+ * command left to write.
  *
  * Context: Caller must hold zldev->tie_lock and must have waited for the
  * previous TIE write with zl3073x_chan_tie_ready_wait().
  * Return: 0 on success, <0 on error
  */
-int zl3073x_chan_tie_write(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns)
+int zl3073x_chan_tie_prepare(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns)
 {
 	s64 tie_data;
 	int rc;
 
 	lockdep_assert_held(&zldev->tie_lock);
 
-	/* Convert ns to TIE units (0.01 ps = 10^-14 s) */
-	tie_data = delta_ns * 100000LL;
-
-	rc = zl3073x_write_u48(zldev, ZL_REG_DPLL_TIE_DATA(ch), tie_data);
-	if (rc)
-		return rc;
-
 	rc = zl3073x_write_u8(zldev, ZL_REG_DPLL_TIE_CTRL_MASK, BIT(ch));
 	if (rc)
 		return rc;
+
+	/* Convert ns to TIE units (0.01 ps = 10^-14 s) */
+	tie_data = delta_ns * 100000LL;
+
+	return zl3073x_write_u48(zldev, ZL_REG_DPLL_TIE_DATA(ch), tie_data);
+}
+
+/**
+ * zl3073x_chan_tie_tod_check - check the ToD is in a window for a TIE write
+ * @zldev: pointer to zl3073x device
+ * @ch: DPLL channel index
+ * @delta_ns: the step in nanoseconds, within [ZL_TIE_WR_MIN_NS,
+ *            ZL_TIE_WR_MAX_NS)
+ *
+ * Checks that the ToD nanoseconds are in the window where the device gets
+ * the ToD seconds right (see ZL_TIE_WR_WRAP_NS in chan.h): at least |delta|
+ * for a negative step, which must not take them below zero, or below
+ * 1 s - delta for a positive one, which must not take them across the next
+ * second, with ZL_TIE_WR_TOD_GUARD_NS to spare before the window closes so
+ * that the step applied by the device a few ms after the command still
+ * falls inside. The time spent reading the ToD counts against the spare.
+ *
+ * Context: Caller must serialize all zl3073x_chan_tod_* calls externally.
+ * Return: 0 when the ToD is in the window, the time in microseconds until
+ * the window opens when it is not, <0 on error
+ */
+static int zl3073x_chan_tie_tod_check(struct zl3073x_dev *zldev, u8 ch,
+				      long delta_ns)
+{
+	long lo, hi, wait_ns;
+	struct timespec64 ts;
+	s64 start, elapsed;
+	int rc;
+
+	if (delta_ns < 0) {
+		lo = -delta_ns;
+		hi = NSEC_PER_SEC - ZL_TIE_WR_TOD_GUARD_NS;
+	} else {
+		lo = 0;
+		hi = NSEC_PER_SEC - delta_ns - ZL_TIE_WR_TOD_GUARD_NS;
+	}
+
+	start = ktime_get_ns();
+	rc = zl3073x_chan_tod_read(zldev, ch, false, &ts, NULL);
+	if (rc)
+		return rc;
+
+	/* The nanoseconds moved on while the read ran: check the end of the
+	 * window against their projected value. Counting from before the
+	 * read only makes the check stricter.
+	 */
+	elapsed = ktime_get_ns() - start;
+	if (ts.tv_nsec >= lo && ts.tv_nsec + elapsed < hi)
+		return 0;
+
+	/* The nanoseconds reach the window start in this second, or in the
+	 * next one when the window has already closed.
+	 */
+	wait_ns = lo - ts.tv_nsec;
+	if (wait_ns <= 0)
+		wait_ns += NSEC_PER_SEC;
+
+	return DIV_ROUND_UP(wait_ns, NSEC_PER_USEC);
+}
+
+/**
+ * zl3073x_chan_tie_write - issue a TIE write loaded for a channel
+ * @zldev: pointer to zl3073x device
+ * @ch: DPLL channel index
+ * @delta_ns: the step loaded by zl3073x_chan_tie_prepare()
+ *
+ * Writes the command of the TIE write. The device steps the ToD counter by
+ * the same amount, so when zl3073x_chan_tie_needs_window() is true for the
+ * step, the command is written only when the ToD is in a window where the
+ * device gets the ToD seconds right (see zl3073x_chan_tie_tod_check()).
+ * Otherwise nothing is written and the caller has to call again once the
+ * window opens.
+ *
+ * Context: Caller must hold zldev->tie_lock and must serialize all
+ * zl3073x_chan_tod_* calls externally.
+ * Return: 0 when the write was issued, the time in microseconds until the
+ * ToD window opens when it was not, <0 on error
+ */
+int zl3073x_chan_tie_write(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns)
+{
+	int rc;
+
+	lockdep_assert_held(&zldev->tie_lock);
+
+	if (zl3073x_chan_tie_needs_window(delta_ns)) {
+		rc = zl3073x_chan_tie_tod_check(zldev, ch, delta_ns);
+		if (rc)
+			return rc;
+	}
 
 	return zl3073x_write_u8(zldev, ZL_REG_DPLL_TIE_CTRL,
 				ZL_DPLL_TIE_CTRL_OP_WR);

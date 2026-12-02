@@ -2649,39 +2649,76 @@ unlock:
 /**
  * zl3073x_dpll_ptp_tie_write - adjust DPLL phase using TIE write
  * @zldpll: DPLL channel
- * @delta: phase adjustment in nanoseconds (must be in (-1s, 1s))
+ * @delta: phase adjustment in nanoseconds (must be in
+ *         [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS))
  *
  * Waits for the previous TIE write without the channel lock, as the device
- * can take up to one second to complete it. The write is then issued under
- * the channel lock, so it is issued only in a mode that supports TIE.
+ * can take up to one second to complete it, and loads the new one. The
+ * write is then issued under the channel lock, so it is issued only in a
+ * mode that supports TIE. A write that the device has to get in a ToD
+ * window (see zl3073x_chan_tie_write()) sleeps until the window opens
+ * without the channel lock and checks the ToD again under it, so the
+ * command follows the check closely.
  *
+ * Context: Caller must hold zldpll->ptp_lock.
  * Return:
  * * %0			- success
  * * %-EOPNOTSUPP	- channel mode does not support TIE
+ * * %-EBUSY		- the ToD window was missed five times
  * * negative		- other error
  */
 static int zl3073x_dpll_ptp_tie_write(struct zl3073x_dpll *zldpll, s64 delta)
 {
+#define ZL_TIE_TOD_WAIT_MAX_RETRIES	5
 	struct zl3073x_dev *zldev = zldpll->dev;
 	const struct zl3073x_chan *chan;
-	int rc;
+	int rc, i;
 
 	mutex_lock(&zldev->tie_lock);
 	rc = zl3073x_chan_tie_ready_wait(zldev);
 	if (rc)
 		goto unlock_tie;
 
-	mutex_lock(&zldpll->lock);
-	chan = zl3073x_chan_state_get(zldev, zldpll->id);
-	if (zl3073x_chan_mode_supports_tie(chan))
-		rc = zl3073x_chan_tie_write(zldev, zldpll->id, delta);
-	else
-		rc = -EOPNOTSUPP;
-	mutex_unlock(&zldpll->lock);
+	/* The ToD check reads the ToD under the channel lock, so it must not
+	 * wait there for a ToD write loaded at the next 1 Hz edge.
+	 */
+	if (zl3073x_chan_tie_needs_window(delta)) {
+		rc = zl3073x_chan_tod_ready_wait(zldev, zldpll->id);
+		if (rc)
+			goto unlock_tie;
+	}
+
+	rc = zl3073x_chan_tie_prepare(zldev, zldpll->id, delta);
+	if (rc)
+		goto unlock_tie;
+
+	for (i = 0; i < ZL_TIE_TOD_WAIT_MAX_RETRIES; i++) {
+		mutex_lock(&zldpll->lock);
+		chan = zl3073x_chan_state_get(zldev, zldpll->id);
+		if (zl3073x_chan_mode_supports_tie(chan))
+			rc = zl3073x_chan_tie_write(zldev, zldpll->id, delta);
+		else
+			rc = -EOPNOTSUPP;
+		mutex_unlock(&zldpll->lock);
+		if (rc <= 0)
+			goto unlock_tie;
+
+		/* Sleep until the ToD window opens. The window can be as short
+		 * as ZL_TIE_WR_TOD_GUARD_NS, less than the slack of a jiffy
+		 * based sleep of up to one second, so use an hrtimer.
+		 */
+		if (i < ZL_TIE_TOD_WAIT_MAX_RETRIES - 1)
+			usleep_range(rc, rc + USEC_PER_MSEC);
+	}
+
+	dev_warn(zldev->dev, "DPLL%u no safe ToD window for TIE write\n",
+		 zldpll->id);
+	rc = -EBUSY;
 unlock_tie:
 	mutex_unlock(&zldev->tie_lock);
 
 	return rc;
+#undef ZL_TIE_TOD_WAIT_MAX_RETRIES
 }
 
 /**
@@ -2695,7 +2732,9 @@ unlock_tie:
  * falling back to ToD read-modify-write if phase step or TIE write
  * fails. In AUTO/REFLOCK modes, large deltas are split into ToD
  * read-modify-write for seconds and TIE write for the sub-second
- * remainder. Sub-second deltas use TIE write directly.
+ * remainder. Sub-second deltas use TIE write directly, except for a
+ * remainder outside [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS), which moves a
+ * second through the ToD first.
  *
  * If the seconds part was already committed when the sub-second
  * mechanism fails, returns 0 to prevent the PTP servo from retrying
@@ -2709,13 +2748,16 @@ static int zl3073x_dpll_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 						   ptp_info);
 	struct zl3073x_dev *zldev = zldpll->dev;
 	const struct zl3073x_chan *chan;
-	bool sec_adjusted = false;
 	struct timespec64 ts;
 	bool is_nco, is_tie;
+	s32 rem;
+	s64 sec;
 	int rc;
 
 	if (!delta)
 		return 0;
+
+	sec = div_s64_rem(delta, NSEC_PER_SEC, &rem);
 
 	guard(mutex)(&zldpll->ptp_lock);
 
@@ -2729,29 +2771,36 @@ static int zl3073x_dpll_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 	is_tie = zl3073x_chan_mode_supports_tie(chan);
 	mutex_unlock(&zldpll->lock);
 
-	/* Modes without phase step or TIE use plain ToD adjust */
-	if (!is_nco && !is_tie)
+	/* Modes without phase step or TIE, and deltas without a sub-second
+	 * remainder, use plain ToD adjust.
+	 */
+	if (!rem || (!is_nco && !is_tie))
 		return zl3073x_chan_tod_adjust(zldev, zldpll->id,
 					       ns_to_timespec64(delta));
 
 	/* Split off seconds via ToD read-modify-write so the sub-second
 	 * remainder can be applied through the output-coherent mechanism
-	 * (phase step or TIE write).
+	 * (phase step or TIE write). A TIE write only works within
+	 * [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS): move a second of a remainder
+	 * outside to the ToD.
 	 */
-	if (delta >= NSEC_PER_SEC || delta <= -NSEC_PER_SEC) {
-		s32 remainder;
+	if (is_tie) {
+		if (rem < ZL_TIE_WR_MIN_NS) {
+			sec--;
+			rem += NSEC_PER_SEC;
+		} else if (rem >= ZL_TIE_WR_MAX_NS) {
+			sec++;
+			rem -= NSEC_PER_SEC;
+		}
+	}
 
-		ts.tv_sec = div_s64_rem(delta, NSEC_PER_SEC, &remainder);
+	if (sec) {
+		ts.tv_sec = sec;
 		ts.tv_nsec = 0;
-		delta = remainder;
 
 		rc = zl3073x_chan_tod_adjust(zldev, zldpll->id, ts);
 		if (rc)
 			return rc;
-
-		/* No sub-second remainder, done */
-		if (!delta)
-			return 0;
 
 		/* Wait for the ToD write to be applied at the 1 Hz edge
 		 * before issuing phase step or TIE write, so the pending
@@ -2760,24 +2809,22 @@ static int zl3073x_dpll_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 		rc = zl3073x_chan_tod_ready_wait(zldev, zldpll->id);
 		if (rc)
 			return rc;
-
-		sec_adjusted = true;
 	}
 
 	/* Apply sub-second delta via phase step (NCO) or TIE write */
 	if (is_nco) {
-		rc = zl3073x_dpll_ptp_adjtime_phase_step(zldpll, delta);
+		rc = zl3073x_dpll_ptp_adjtime_phase_step(zldpll, rem);
 		if (!rc)
 			return 0;
 	} else {
-		rc = zl3073x_dpll_ptp_tie_write(zldpll, delta);
+		rc = zl3073x_dpll_ptp_tie_write(zldpll, rem);
 		if (!rc)
 			return 0;
 	}
 
 	/* Phase step or TIE write failed, fall back to ToD adjust */
 	rc = zl3073x_chan_tod_adjust(zldev, zldpll->id,
-				     ns_to_timespec64(delta));
+				     ns_to_timespec64(rem));
 
 	/* In the unlikely event that both phase step/TIE write and fallback
 	 * ToD adjust fail after seconds were already committed, return
@@ -2785,7 +2832,7 @@ static int zl3073x_dpll_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 	 * applying seconds again. The sub-second residual will self-correct
 	 * in the next servo cycle.
 	 */
-	if (rc && sec_adjusted) {
+	if (rc && sec) {
 		dev_warn(zldev->dev,
 			 "Sub-second adjustment failed after seconds applied\n");
 		return 0;
@@ -2841,7 +2888,8 @@ zl3073x_dpll_ptp_adjfine(struct ptp_clock_info *info, long scaled_ppm)
  * @delta: phase adjustment in nanoseconds
  *
  * Only supported in AUTO and REFLOCK modes. Uses TIE write for
- * nanosecond resolution phase adjustment.
+ * nanosecond resolution phase adjustment; the PTP core keeps @delta
+ * within the limit advertised by zl3073x_dpll_ptp_getmaxphase().
  *
  * Return:
  * * %0			- success or @delta is zero (no-op)
@@ -2877,10 +2925,12 @@ static int zl3073x_dpll_ptp_adjphase(struct ptp_clock_info *info, s32 delta)
 static s32
 zl3073x_dpll_ptp_getmaxphase(struct ptp_clock_info *info __always_unused)
 {
-	/* HW limits TIE write to +-1 second. Return the constant HW
-	 * limit and let adjphase handle mode-specific checks.
+	/* The TIE write gets the ToD seconds right only down to
+	 * ZL_TIE_WR_MIN_NS (see zl3073x_chan_tie_write()) and the PTP core
+	 * applies the limit symmetrically. adjphase handles the mode-specific
+	 * checks.
 	 */
-	return NSEC_PER_SEC - 1;
+	return -ZL_TIE_WR_MIN_NS;
 }
 
 static const struct ptp_clock_info zl3073x_dpll_ptp_clock_info = {
