@@ -2516,8 +2516,8 @@ static int zl3073x_dpll_ptp_phase_step(struct zl3073x_dpll *zldpll,
 /**
  * zl3073x_dpll_ptp_adjtime_phase_step - adjust sub-second time via phase step
  * @zldpll: DPLL channel
- * @delta: time adjustment in nanoseconds (must be within (-NSEC_PER_SEC,
- *         NSEC_PER_SEC))
+ * @delta: time adjustment in nanoseconds (must be within (0, NSEC_PER_SEC),
+ *         the device supports positive phase steps only)
  *
  * Uses the output phase step mechanism with tod_step=1 to adjust both
  * the output clock phase and the ToD counter simultaneously. This keeps
@@ -2712,7 +2712,9 @@ unlock_tie:
  *
  * For NCO, the seconds go through a ToD read-modify-write and the
  * sub-second remainder through an output phase step, falling back to a
- * ToD read-modify-write if the phase step fails. In AUTO/REFLOCK modes
+ * ToD read-modify-write if the phase step fails. The phase step must be
+ * positive, so a negative remainder moves a second through the ToD
+ * first and the step becomes 1 s + remainder. In AUTO/REFLOCK modes
  * the remainder goes through a TIE write instead, except for a remainder
  * outside [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS), which moves a second
  * through the ToD first. Modes without phase step or TIE, and
@@ -2754,7 +2756,11 @@ static int zl3073x_dpll_ptp_time_adjust(struct zl3073x_dpll *zldpll, s64 sec,
 	}
 
 	/* A TIE write only works within [ZL_TIE_WR_MIN_NS, ZL_TIE_WR_MAX_NS):
-	 * move a second of a remainder outside to the ToD.
+	 * move a second of a remainder outside to the ToD. The device
+	 * supports only positive phase steps: step a negative remainder by
+	 * 1 s + remainder instead, which puts the outputs with a period that
+	 * divides one second at the same phase, and take the second off the
+	 * ToD.
 	 */
 	if (is_tie) {
 		if (rem < ZL_TIE_WR_MIN_NS) {
@@ -2764,6 +2770,9 @@ static int zl3073x_dpll_ptp_time_adjust(struct zl3073x_dpll *zldpll, s64 sec,
 			sec++;
 			rem -= NSEC_PER_SEC;
 		}
+	} else if (rem < 0) {
+		sec--;
+		rem += NSEC_PER_SEC;
 	}
 
 	if (sec) {
