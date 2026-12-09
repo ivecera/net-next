@@ -392,9 +392,10 @@ int zl3073x_chan_tod_write(struct zl3073x_dev *zldev, u8 ch,
  *
  * Reads the next-Hz ToD and current ToD, then checks whether enough time
  * remains before the next 1 Hz rollover to safely complete the write.
- * Re-reads if the 1 Hz tick crossed between the two reads or if less
- * than 20 ms remains before the next rollover. Applies @delta and writes
- * the result back.
+ * Re-reads if the 1 Hz tick crossed between the two reads, or after the
+ * rollover if less than 50 ms remains before it: a write that reaches the
+ * device after the rollover is loaded at the next one, with the seconds
+ * meant for this one. Applies @delta and writes the result back.
  *
  * Context: Caller must serialize all zl3073x_chan_tod_* calls externally.
  * Return: 0 on success, <0 on error
@@ -403,7 +404,7 @@ int zl3073x_chan_tod_adjust(struct zl3073x_dev *zldev, u8 ch,
 			    struct timespec64 delta)
 {
 #define ZL_TOD_MAX_RETRIES	20
-	static const long threshold_ns = 20 * NSEC_PER_MSEC;
+	static const long threshold_ns = 50 * NSEC_PER_MSEC;
 	struct timespec64 ts_next, ts_cur, diff;
 	int rc, i;
 
@@ -423,6 +424,10 @@ int zl3073x_chan_tod_adjust(struct zl3073x_dev *zldev, u8 ch,
 		if (diff.tv_sec > 0 ||
 		    (!diff.tv_sec && diff.tv_nsec >= threshold_ns))
 			break;
+
+		/* Too close to the rollover: wait until it has passed */
+		if (!diff.tv_sec && diff.tv_nsec > 0)
+			fsleep(DIV_ROUND_UP(diff.tv_nsec, NSEC_PER_USEC));
 	}
 	if (i == ZL_TOD_MAX_RETRIES) {
 		dev_warn(zldev->dev,
