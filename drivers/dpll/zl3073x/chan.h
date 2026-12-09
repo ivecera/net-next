@@ -21,6 +21,8 @@ struct zl3073x_dev;
  * @mon_status: monitor status register value
  * @refsel_status: reference selection status register value
  * @df_offset: frequency offset vs tracked reference in 2^-48 steps
+ * @step_time_thresh: DPLL phase step in ns from which the device steps the
+ *                    ToD at once (step-time) instead of pulling it in
  */
 struct zl3073x_chan {
 	struct_group(cfg,
@@ -33,6 +35,7 @@ struct zl3073x_chan {
 		u8	refsel_status;
 		s64	df_offset;
 	);
+	u32	step_time_thresh;
 };
 
 int zl3073x_chan_state_fetch(struct zl3073x_dev *zldev, u8 index);
@@ -52,6 +55,9 @@ int zl3073x_chan_tod_write(struct zl3073x_dev *zldev, u8 ch,
 			   struct timespec64 ts);
 int zl3073x_chan_tod_adjust(struct zl3073x_dev *zldev, u8 ch,
 			    struct timespec64 delta);
+int zl3073x_chan_tod_offset(struct zl3073x_dev *zldev, u8 ch, s64 *offset);
+int zl3073x_chan_tod_step_wait(struct zl3073x_dev *zldev, u8 ch, s64 offset,
+			       s64 delta_ns, s64 *sec_err);
 int zl3073x_chan_phase_step_ready_wait(struct zl3073x_dev *zldev);
 int zl3073x_chan_phase_step(struct zl3073x_dev *zldev, u8 ch,
 			    u16 out_mask, s32 step_cycles, bool tod_step);
@@ -94,6 +100,13 @@ int zl3073x_chan_tie_ready_wait(struct zl3073x_dev *zldev);
 int zl3073x_chan_tie_prepare(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns);
 int zl3073x_chan_tie_write(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns);
 
+/* Steps of ZL_TOD_STEP_MIN_NS or more are waited for with
+ * zl3073x_chan_tod_step_wait(); a smaller one does not stand out from the
+ * timing of the ToD reads, and a read that misses it is off by less than
+ * that.
+ */
+#define ZL_TOD_STEP_MIN_NS	(2 * NSEC_PER_MSEC)
+
 /**
  * zl3073x_chan_df_offset_get - get cached df_offset vs tracked reference
  * @chan: pointer to channel state
@@ -104,6 +117,18 @@ static inline s64
 zl3073x_chan_df_offset_get(const struct zl3073x_chan *chan)
 {
 	return chan->df_offset;
+}
+
+/**
+ * zl3073x_chan_step_time_thresh_get - get the step-time threshold
+ * @chan: pointer to channel state
+ *
+ * Return: DPLL phase step in ns from which the device steps the ToD at once
+ */
+static inline u32
+zl3073x_chan_step_time_thresh_get(const struct zl3073x_chan *chan)
+{
+	return chan->step_time_thresh;
 }
 
 /**

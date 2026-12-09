@@ -163,14 +163,16 @@ int zl3073x_chan_nco_mode_set(struct zl3073x_dev *zldev, u8 index)
  * @zldev: pointer to zl3073x_dev structure
  * @index: DPLL channel index to fetch state for
  *
- * Reads the mode_refsel, status and reference priority registers for
- * the given DPLL channel and stores the values for later use.
+ * Reads the mode_refsel, status, step-time threshold, step-time resolution
+ * and reference priority registers for the given DPLL channel and stores
+ * the values for later use.
  *
  * Return: 0 on success, <0 on error
  */
 int zl3073x_chan_state_fetch(struct zl3073x_dev *zldev, u8 index)
 {
 	struct zl3073x_chan *chan = &zldev->chan[index];
+	u32 thresh, reso;
 	int rc, i;
 
 	rc = zl3073x_read_u8(zldev, ZL_REG_DPLL_CTRL(index), &chan->ctrl);
@@ -210,6 +212,20 @@ int zl3073x_chan_state_fetch(struct zl3073x_dev *zldev, u8 index)
 			   ZL_REG_DPLL_MB_MASK, BIT(index));
 	if (rc)
 		return rc;
+
+	rc = zl3073x_read_u32(zldev, ZL_REG_DPLL_STEP_TIME_THRESH, &thresh);
+	if (rc)
+		return rc;
+
+	rc = zl3073x_read_u32(zldev, ZL_REG_DPLL_STEP_TIME_RESO, &reso);
+	if (rc)
+		return rc;
+
+	/* The device uses the resolution (in ps) as the threshold (in ns)
+	 * when the threshold is smaller
+	 */
+	chan->step_time_thresh = max_t(u32, thresh,
+				       DIV_ROUND_UP(reso, PSEC_PER_NSEC));
 
 	/* Read reference priority registers */
 	for (i = 0; i < ARRAY_SIZE(chan->ref_prio); i++) {
@@ -443,6 +459,86 @@ int zl3073x_chan_tod_adjust(struct zl3073x_dev *zldev, u8 ch,
 
 	return zl3073x_chan_tod_write(zldev, ch, ts_next);
 #undef ZL_TOD_MAX_RETRIES
+}
+
+/**
+ * zl3073x_chan_tod_offset - read the ToD as an offset to CLOCK_MONOTONIC
+ * @zldev: pointer to zl3073x device
+ * @ch: DPLL channel index
+ * @offset: ToD minus CLOCK_MONOTONIC at the ToD read, in nanoseconds
+ *
+ * Context: Caller must serialize all zl3073x_chan_tod_* calls externally.
+ * Return: 0 on success, <0 on error
+ */
+int zl3073x_chan_tod_offset(struct zl3073x_dev *zldev, u8 ch, s64 *offset)
+{
+	struct ptp_system_timestamp sts = { .clockid = CLOCK_MONOTONIC };
+	struct timespec64 ts;
+	s64 pre, post;
+	int rc;
+
+	rc = zl3073x_chan_tod_read(zldev, ch, false, &ts, &sts);
+	if (rc)
+		return rc;
+
+	pre = ktime_to_ns(sts.pre_sts.systime);
+	post = ktime_to_ns(sts.post_sts.systime);
+	*offset = timespec64_to_ns(&ts) - pre - ((post - pre) >> 1);
+
+	return 0;
+}
+
+/**
+ * zl3073x_chan_tod_step_wait - wait for the ToD to show a step
+ * @zldev: pointer to zl3073x device
+ * @ch: DPLL channel index
+ * @offset: ToD offset to CLOCK_MONOTONIC before the step, from
+ *          zl3073x_chan_tod_offset()
+ * @delta_ns: the step in nanoseconds
+ * @sec_err: set to the whole seconds the ToD moved by on top of @delta_ns
+ *
+ * A TIE write or an output phase step reaches the ToD only some ms after
+ * the command (4 to 25 ms after a TIE write on the tested boards), and a
+ * ToD read before that misses it. A TIE step that lands after its ToD
+ * window has closed (see zl3073x_chan_tie_tod_check()) moves the ToD by
+ * the step +- 1 s instead. Reads the ToD until the move of its offset to
+ * CLOCK_MONOTONIC is closer to the step, or to the step +- 1 s, than to
+ * no move at all, and reports which one in @sec_err.
+ *
+ * Context: Caller must serialize all zl3073x_chan_tod_* calls externally.
+ * Return: 0 when the ToD shows the step, -ETIMEDOUT when it did not within
+ * ZL_POLL_TOD_STEP_TIMEOUT_US, <0 on other error
+ */
+int zl3073x_chan_tod_step_wait(struct zl3073x_dev *zldev, u8 ch, s64 offset,
+			       s64 delta_ns, s64 *sec_err)
+{
+	s64 moved, dist, best;
+	ktime_t timeout;
+	int rc, i;
+
+	timeout = ktime_add_us(ktime_get(), ZL_POLL_TOD_STEP_TIMEOUT_US);
+	for (;;) {
+		rc = zl3073x_chan_tod_offset(zldev, ch, &moved);
+		if (rc)
+			return rc;
+
+		moved -= offset;
+		best = abs(moved);
+		for (i = -1; i <= 1; i++) {
+			dist = abs(moved - delta_ns - i * (s64)NSEC_PER_SEC);
+			if (dist < best) {
+				best = dist;
+				*sec_err = i;
+			}
+		}
+		if (best < abs(moved))
+			return 0;
+
+		if (ktime_after(ktime_get(), timeout))
+			return -ETIMEDOUT;
+
+		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
+	}
 }
 
 /**
