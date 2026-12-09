@@ -32,6 +32,11 @@ struct zl3073x_dpll;
 #define ZL_POLL_PHASE_STEP_TIMEOUT_US	(5000 * USEC_PER_MSEC)
 #define ZL_POLL_TIE_WR_TIMEOUT_US	(1000 * USEC_PER_MSEC)
 #define ZL_POLL_TOD_RD_TIMEOUT_US	(30 * USEC_PER_MSEC)
+/* A TIE step right after another one can reach the ToD only with the next
+ * phase measurement of the DPLL, up to a second later with a 1 PPS
+ * reference.
+ */
+#define ZL_POLL_TOD_STEP_TIMEOUT_US	(2000 * USEC_PER_MSEC)
 /* A ToD write completes at the next internal 1 Hz edge, up to one second
  * after it was issued, plus device and bus latency.
  */

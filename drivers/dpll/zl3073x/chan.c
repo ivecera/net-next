@@ -163,14 +163,16 @@ int zl3073x_chan_nco_mode_set(struct zl3073x_dev *zldev, u8 index)
  * @zldev: pointer to zl3073x_dev structure
  * @index: DPLL channel index to fetch state for
  *
- * Reads the mode_refsel, status and reference priority registers for
- * the given DPLL channel and stores the values for later use.
+ * Reads the mode_refsel, status, step-time threshold, step-time resolution
+ * and reference priority registers for the given DPLL channel and stores
+ * the values for later use.
  *
  * Return: 0 on success, <0 on error
  */
 int zl3073x_chan_state_fetch(struct zl3073x_dev *zldev, u8 index)
 {
 	struct zl3073x_chan *chan = &zldev->chan[index];
+	u32 thresh, reso;
 	int rc, i;
 
 	rc = zl3073x_read_u8(zldev, ZL_REG_DPLL_CTRL(index), &chan->ctrl);
@@ -210,6 +212,20 @@ int zl3073x_chan_state_fetch(struct zl3073x_dev *zldev, u8 index)
 			   ZL_REG_DPLL_MB_MASK, BIT(index));
 	if (rc)
 		return rc;
+
+	rc = zl3073x_read_u32(zldev, ZL_REG_DPLL_STEP_TIME_THRESH, &thresh);
+	if (rc)
+		return rc;
+
+	rc = zl3073x_read_u32(zldev, ZL_REG_DPLL_STEP_TIME_RESO, &reso);
+	if (rc)
+		return rc;
+
+	/* The device uses the resolution (in ps) as the threshold (in ns)
+	 * when the threshold is smaller
+	 */
+	chan->step_time_thresh = max_t(u32, thresh,
+				       DIV_ROUND_UP(reso, PSEC_PER_NSEC));
 
 	/* Read reference priority registers */
 	for (i = 0; i < ARRAY_SIZE(chan->ref_prio); i++) {
@@ -445,6 +461,101 @@ int zl3073x_chan_tod_adjust(struct zl3073x_dev *zldev, u8 ch,
 #undef ZL_TOD_MAX_RETRIES
 }
 
+/* ToD minus CLOCK_MONOTONIC in the middle of the ToD read */
+static s64 zl3073x_chan_tod_sts_offset(const struct timespec64 *ts,
+				       const struct ptp_system_timestamp *sts)
+{
+	s64 pre = ktime_to_ns(sts->pre_sts.systime);
+	s64 post = ktime_to_ns(sts->post_sts.systime);
+
+	return timespec64_to_ns(ts) - pre - ((post - pre) >> 1);
+}
+
+/**
+ * zl3073x_chan_tod_offset - read the ToD as an offset to CLOCK_MONOTONIC
+ * @zldev: pointer to zl3073x device
+ * @ch: DPLL channel index
+ * @offset: ToD minus CLOCK_MONOTONIC at the ToD read, in nanoseconds
+ *
+ * Context: Caller must serialize all zl3073x_chan_tod_* calls externally.
+ * Return: 0 on success, -ERANGE when the ToD is out of the range accepted
+ * by timespec64_valid_settod(), <0 on other error
+ */
+int zl3073x_chan_tod_offset(struct zl3073x_dev *zldev, u8 ch, s64 *offset)
+{
+	struct ptp_system_timestamp sts = { .clockid = CLOCK_MONOTONIC };
+	struct timespec64 ts;
+	int rc;
+
+	rc = zl3073x_chan_tod_read(zldev, ch, false, &ts, &sts);
+	if (rc)
+		return rc;
+
+	if (!timespec64_valid_settod(&ts))
+		return -ERANGE;
+
+	*offset = zl3073x_chan_tod_sts_offset(&ts, &sts);
+
+	return 0;
+}
+
+/**
+ * zl3073x_chan_tod_step_wait - wait for the ToD to show a step
+ * @zldev: pointer to zl3073x device
+ * @ch: DPLL channel index
+ * @offset: ToD offset to CLOCK_MONOTONIC before the step, from
+ *          zl3073x_chan_tod_offset()
+ * @delta_ns: the step in nanoseconds
+ * @sec_err: set to the whole seconds the ToD moved by on top of @delta_ns
+ *           for a TIE step, NULL for an output phase step
+ *
+ * A TIE write or an output phase step reaches the ToD only some ms after
+ * the command (4 to 25 ms after a TIE write on the tested boards), and a
+ * ToD read before that misses it. A TIE step that lands after its ToD
+ * window has closed (see zl3073x_chan_tie_tod_check()) moves the ToD by
+ * the step +- 1 s instead; an output phase step gets the ToD seconds right
+ * for both signs. Reads the ToD until the move of its offset to
+ * CLOCK_MONOTONIC is closer to the step, or for a TIE step to the step
+ * +- 1 s, than to no move at all, and reports which one in @sec_err.
+ *
+ * Context: Caller must serialize all zl3073x_chan_tod_* calls externally.
+ * Return: 0 when the ToD shows the step, -ETIMEDOUT when it did not within
+ * ZL_POLL_TOD_STEP_TIMEOUT_US, <0 on other error
+ */
+int zl3073x_chan_tod_step_wait(struct zl3073x_dev *zldev, u8 ch, s64 offset,
+			       s64 delta_ns, s64 *sec_err)
+{
+	int n = sec_err ? 1 : 0;
+	s64 moved, dist, best;
+	ktime_t timeout;
+	int rc, i;
+
+	timeout = ktime_add_us(ktime_get(), ZL_POLL_TOD_STEP_TIMEOUT_US);
+	for (;;) {
+		rc = zl3073x_chan_tod_offset(zldev, ch, &moved);
+		if (rc)
+			return rc;
+
+		moved -= offset;
+		best = abs(moved);
+		for (i = -n; i <= n; i++) {
+			dist = abs(moved - delta_ns - i * (s64)NSEC_PER_SEC);
+			if (dist < best) {
+				best = dist;
+				if (sec_err)
+					*sec_err = i;
+			}
+		}
+		if (best < abs(moved))
+			return 0;
+
+		if (ktime_after(ktime_get(), timeout))
+			return -ETIMEDOUT;
+
+		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
+	}
+}
+
 /**
  * zl3073x_chan_df_offset_set - write delta frequency offset to hardware
  * @zldev: pointer to zl3073x device
@@ -522,6 +633,8 @@ int zl3073x_chan_tie_prepare(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns)
  * @ch: DPLL channel index
  * @delta_ns: the step in nanoseconds, within [ZL_TIE_WR_MIN_NS,
  *            ZL_TIE_WR_MAX_NS)
+ * @offset: if not NULL, set to the ToD offset to CLOCK_MONOTONIC (see
+ *          zl3073x_chan_tod_offset()) when the ToD is in the window
  *
  * Checks that the ToD nanoseconds are in the window where the device gets
  * the ToD seconds right (see ZL_TIE_WR_WRAP_NS in chan.h): at least |delta|
@@ -536,8 +649,9 @@ int zl3073x_chan_tie_prepare(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns)
  * the window opens when it is not, <0 on error
  */
 static int zl3073x_chan_tie_tod_check(struct zl3073x_dev *zldev, u8 ch,
-				      long delta_ns)
+				      long delta_ns, s64 *offset)
 {
+	struct ptp_system_timestamp sts = { .clockid = CLOCK_MONOTONIC };
 	long lo, hi, wait_ns;
 	struct timespec64 ts;
 	s64 start, elapsed;
@@ -552,7 +666,7 @@ static int zl3073x_chan_tie_tod_check(struct zl3073x_dev *zldev, u8 ch,
 	}
 
 	start = ktime_get_ns();
-	rc = zl3073x_chan_tod_read(zldev, ch, false, &ts, NULL);
+	rc = zl3073x_chan_tod_read(zldev, ch, false, &ts, &sts);
 	if (rc)
 		return rc;
 
@@ -561,8 +675,11 @@ static int zl3073x_chan_tie_tod_check(struct zl3073x_dev *zldev, u8 ch,
 	 * read only makes the check stricter.
 	 */
 	elapsed = ktime_get_ns() - start;
-	if (ts.tv_nsec >= lo && ts.tv_nsec + elapsed < hi)
+	if (ts.tv_nsec >= lo && ts.tv_nsec + elapsed < hi) {
+		if (offset)
+			*offset = zl3073x_chan_tod_sts_offset(&ts, &sts);
 		return 0;
+	}
 
 	/* The nanoseconds reach the window start in this second, or in the
 	 * next one when the window has already closed.
@@ -579,6 +696,8 @@ static int zl3073x_chan_tie_tod_check(struct zl3073x_dev *zldev, u8 ch,
  * @zldev: pointer to zl3073x device
  * @ch: DPLL channel index
  * @delta_ns: the step loaded by zl3073x_chan_tie_prepare()
+ * @offset: if not NULL, set to the ToD offset to CLOCK_MONOTONIC (see
+ *          zl3073x_chan_tod_offset()) read right before the command
  *
  * Writes the command of the TIE write. The device steps the ToD counter by
  * the same amount, so when zl3073x_chan_tie_needs_window() is true for the
@@ -592,17 +711,19 @@ static int zl3073x_chan_tie_tod_check(struct zl3073x_dev *zldev, u8 ch,
  * Return: 0 when the write was issued, the time in microseconds until the
  * ToD window opens when it was not, <0 on error
  */
-int zl3073x_chan_tie_write(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns)
+int zl3073x_chan_tie_write(struct zl3073x_dev *zldev, u8 ch, s64 delta_ns,
+			   s64 *offset)
 {
-	int rc;
+	int rc = 0;
 
 	lockdep_assert_held(&zldev->tie_lock);
 
-	if (zl3073x_chan_tie_needs_window(delta_ns)) {
-		rc = zl3073x_chan_tie_tod_check(zldev, ch, delta_ns);
-		if (rc)
-			return rc;
-	}
+	if (zl3073x_chan_tie_needs_window(delta_ns))
+		rc = zl3073x_chan_tie_tod_check(zldev, ch, delta_ns, offset);
+	else if (offset)
+		rc = zl3073x_chan_tod_offset(zldev, ch, offset);
+	if (rc)
+		return rc;
 
 	return zl3073x_write_u8(zldev, ZL_REG_DPLL_TIE_CTRL,
 				ZL_DPLL_TIE_CTRL_OP_WR);
